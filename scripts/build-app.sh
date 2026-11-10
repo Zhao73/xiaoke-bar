@@ -4,7 +4,7 @@
 #      SIGN_ID="Developer ID Application: …" ./scripts/build-app.sh   用开发者证书签名（强化运行时，可公证）
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VERSION="1.2.1"
+VERSION="1.3.0"
 APP="dist/小克额度栏.app"
 swift build -c release --arch arm64
 rm -rf "$APP"
