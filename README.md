@@ -88,8 +88,9 @@ Extra Claude accounts are picked up automatically from launcher scripts in `~/.l
 
 ### Little things
 
+- **Screenshot and annotate** (⌃⌘A, configurable): drag to select, then draw boxes, arrows, mosaic or text, or drop numbered notes. “Send to session” switches to a running Claude / Codex session, and ⌘V pastes the screenshot together with every note.
 - **Privacy mode** blurs session titles, folder names and AI messages everywhere — handy for screen recordings and screenshots. Emails can be partially masked too.
-- English, 简体中文, 繁體中文 and 日本語.
+- English, 简体中文, 繁體中文, 日本語, 한국어, Deutsch, Français, Español, Italiano and Português.
 - Light and dark, with an aurora background that shifts with the pets' mood.
 - Keyboard: ⌘1–5 switch tabs, ⌘R refresh, ⌘, settings.
 - The menu bar item can rotate between quota, CPU, memory, disk and today's tokens.

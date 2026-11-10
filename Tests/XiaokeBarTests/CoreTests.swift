@@ -57,6 +57,23 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(s2.days.values.first?.o, 15)
     }
 
+    /// claude -p / SDK 的会话：第一行是几十 KB 的排队记录（整段提示词），入口字段在十几万字节之后，也要认出来藏掉
+    func testSdkSessionHiddenWhenEntrypointIsPastFirst64KB() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let f = dir.appendingPathComponent("s2.jsonl")
+        let prompt = String(repeating: "あなたは日本の犬舎で働く", count: 2_000)   // 约 72KB
+        let queue = #"{"type":"queue-operation","operation":"enqueue","content":"\#(prompt)"}"# + "\n"
+        let user = #"{"type":"user","entrypoint":"sdk-cli","isSidechain":false,"message":{"role":"user","content":"\#(prompt)"}}"# + "\n"
+        try (queue + queue + user).write(to: f, atomically: true, encoding: .utf8)
+        let s = TokenScannerTestHook.scanClaude(path: f.path, rec: FileRecord(provider: .claude))
+        XCTAssertTrue(s.hidden)
+        XCTAssertEqual(s.headVersion, FileRecord.currentHeadVersion)
+        // 旧版缓存（只看了前 64KB、判成没藏）会按新规则重看一次
+        var old = s; old.hidden = false; old.headVersion = 0
+        XCTAssertTrue(TokenScannerTestHook.scanClaude(path: f.path, rec: old).hidden)
+    }
+
     func testRenewalIsInFuture() {
         var a = ClaudeAccount(command: "claude", configDir: "/x", configJSON: "/x.json", keychainService: "s", isDefault: true)
         a.subscriptionCreatedAt = ISO.date("2025-05-23T02:38:03.139353Z")

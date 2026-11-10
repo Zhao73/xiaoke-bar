@@ -33,8 +33,21 @@ struct Logo: View {
 struct PixelBadge: View {
     var provider: Provider
     var body: some View {
+        // 换了宠物就重画（读一下版本号，SwiftUI 会盯着它）
+        let _ = PetLooks.shared.revision
+        if let s = SpritePets.sheet(provider), let img = SpritePets.badge(s) {
+            // 换成了通用宠物：用它发呆的第一帧
+            Image(decorative: img, scale: 1).resizable().interpolation(.high).scaledToFit()
+                .accessibilityHidden(true)
+        } else {
+            pixels
+        }
+    }
+
+    /// 自定义像素形象 / 小克自带的样子
+    private var pixels: some View {
         Canvas { g, size in
-            let px = PetArt.pixels(provider, PetArt.Pose())
+            let px = PetArt.customBody(provider).map(Self.cells) ?? PetArt.pixels(provider, PetArt.Pose())
             guard let minX = px.map(\.0).min(), let maxX = px.map(\.0).max(),
                   let minY = px.map(\.1).min(), let maxY = px.map(\.1).max() else { return }
             let w = CGFloat(maxX - minX + 1), h = CGFloat(maxY - minY + 1)
@@ -45,6 +58,14 @@ struct PixelBadge: View {
             }
         }
         .accessibilityHidden(true)
+    }
+
+    private static func cells(_ b: CustomBody) -> [(Int, Int, Color)] {
+        var out: [(Int, Int, Color)] = []
+        for (y, row) in b.rows.enumerated() {
+            for (x, ch) in row.enumerated() { if let c = b.color(ch) { out.append((x, y, c)) } }
+        }
+        return out
     }
 }
 
@@ -206,12 +227,13 @@ struct Chip: View {
 
 struct GlassCard<Content: View>: View {
     var tint: Color
+    var padding: CGFloat = 14
     @ViewBuilder var content: Content
     @State private var hover = false
 
     var body: some View {
         content
-            .padding(14)
+            .padding(padding)
             .background {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .fill(.background.opacity(0.55))

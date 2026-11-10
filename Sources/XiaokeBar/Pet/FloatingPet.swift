@@ -56,15 +56,25 @@ struct FloatingPetView: View {
     @State private var landed: Date?
     /// 窗口完全看不见时暂停动画
     @State private var hidden = false
+    /// 贴在屏幕右边：平时缩进「墙」里只露一条把手，鼠标移过去才探出头，移开又缩回去
+    @AppStorage("petDockedRight") private var docked = false
+    @State private var peeking = false
+    @State private var hideTask: Task<Void, Never>?
 
     static let rowHeight: CGFloat = 120, width: CGFloat = 350, maxRows = 4
     private static let pixel: CGFloat = 3.4
     /// 气泡折叠后窗口只留宠物 + 一个小展开按钮这么宽，旁边的屏幕区域可以正常点
     static let collapsedWidth: CGFloat = PetView.cols * pixel + 34
+    /// 贴边时窗口只有宠物这么宽；藏起来时露在屏幕里的宽度；探头时露出宠物身体的比例
+    static let dockedWidth: CGFloat = PetView.cols * pixel + 8
+    private static let dockStrip: CGFloat = 10, peekShare: CGFloat = 0.72
 
     private var collapsed: Bool { model.petBubblesCollapsed }
     /// 乐队舞台要横排好几只宠物，在演奏时不缩窄
-    private var currentWidth: CGFloat { collapsed && model.nowPlaying == nil ? Self.collapsedWidth : Self.width }
+    private var currentWidth: CGFloat {
+        if docked { return Self.dockedWidth }
+        return collapsed && model.nowPlaying == nil ? Self.collapsedWidth : Self.width
+    }
 
     private var window: NSWindow? { NSApp.windows.first { $0.frameAutosaveName == "XiaokeFloatingPet" } }
 
@@ -94,6 +104,13 @@ struct FloatingPetView: View {
             .onEnded { _ in
                 drag = nil
                 landed = Date()
+                // 宠物身体碰到屏幕右边缘就贴进墙里；从墙里拖出来就恢复
+                if let w = window, let vis = dockScreen(w)?.visibleFrame, w.frame.minX + Self.dockedWidth >= vis.maxX - 12 {
+                    docked = true
+                    peek(for: 1.2)
+                } else if docked {
+                    docked = false
+                }
                 window?.saveFrame(usingName: "XiaokeFloatingPet")
             }
     }
@@ -113,7 +130,9 @@ struct FloatingPetView: View {
                     petView(r, index: i, count: list.count)
                         .shadow(color: .black.opacity(0.25), radius: 3, y: 2)
                         .simultaneousGesture(moveGesture)
-                    if collapsed {
+                    if docked {
+                        EmptyView()
+                    } else if collapsed {
                         if let s = r.session { expandButton(s).padding(.bottom, 10) }
                     } else {
                         bubble(r.session, solo: list.count == 1)
@@ -132,6 +151,10 @@ struct FloatingPetView: View {
                     Spacer(minLength: 0)
                 }
                 .frame(height: Self.rowHeight, alignment: .bottomLeading)
+                // 藏在墙里时露出来的小把手（完全透明的地方鼠标会穿过去，得有个实心的东西才摸得到）
+                .overlay(alignment: .bottomLeading) {
+                    if docked, !peeking { dockHandle(r.kind).padding(.bottom, 10).transition(.opacity) }
+                }
                 // 离场：往上飘走变淡
                 .transition(.asymmetric(insertion: .move(edge: .leading).combined(with: .opacity),
                                         removal: .offset(y: -40).combined(with: .scale(scale: 0.6, anchor: .bottomLeading)).combined(with: .opacity)))
@@ -139,8 +162,17 @@ struct FloatingPetView: View {
             }
         }
         .frame(width: currentWidth, height: Self.rowHeight * CGFloat(list.count), alignment: .bottomLeading)
+        // 贴边时整块都能感应鼠标，探出来以后鼠标在宠物身上的空隙里也不会缩回去
+        .background(docked ? Color.black.opacity(0.01) : Color.clear)
         .animation(.spring(duration: 0.45, bounce: 0.25), value: list.map(\.id))
-        .onHover { hover = $0 }
+        .animation(.easeOut(duration: 0.2), value: peeking)
+        .onHover { h in
+            hover = h
+            guard docked else { return }
+            if h { peek() } else { scheduleHide() }
+        }
+        // 会话做完了：探出头报个喜
+        .onChange(of: model.lastDone?.at) { _, at in if docked, at != nil { peek(for: 4) } }
         .environment(\.petsPaused, hidden)
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { n in
             guard let w = n.object as? NSWindow, w == window else { return }
@@ -172,6 +204,7 @@ struct FloatingPetView: View {
         Button(collapsed ? L("展开会话气泡") : L("折叠会话气泡")) { model.petBubblesCollapsed.toggle() }
         Toggle(L("隐私模式（标题打码）"), isOn: Binding(get: { model.privacyMode }, set: { model.privacyMode = $0 }))
         Menu(L("组乐队弹一首 🎸")) { SongMenuItems() }
+        Button(docked ? L("从墙里出来") : L("藏到屏幕右边")) { docked ? undock() : dock() }
         Button(L("打开面板")) { onOpen() }
         Button(L("隐藏桌面宠物")) { onHide() }
     }
@@ -206,12 +239,97 @@ struct FloatingPetView: View {
         .help(L("折叠会话气泡"))
     }
 
+    // MARK: 贴边
+
+    /// 窗口所在的屏幕；右边紧挨着另一块屏幕时不能贴（藏起来的部分会跑到那块屏幕上）
+    private func dockScreen(_ w: NSWindow) -> NSScreen? {
+        guard let s = w.screen ?? NSScreen.main else { return nil }
+        let neighbor = NSScreen.screens.contains { o in
+            o != s && abs(o.frame.minX - s.frame.maxX) < 1 && o.frame.maxY > s.frame.minY && o.frame.minY < s.frame.maxY
+        }
+        return neighbor ? nil : s
+    }
+
+    /// 贴边时的位置：藏起来只露把手，探头时露出大半个宠物；高度不变、不出屏幕上下边
+    private func placeDocked(peek: Bool, animate: Bool) {
+        guard let w = window, let vis = dockScreen(w)?.visibleFrame else { return }
+        let h = Self.rowHeight * CGFloat(rows.count)
+        let x = peek ? vis.maxX - Self.dockedWidth * Self.peekShare : vis.maxX - Self.dockStrip
+        let y = min(max(w.frame.minY, vis.minY), vis.maxY - h)
+        let f = NSRect(x: x, y: y, width: Self.dockedWidth, height: h)
+        guard f != w.frame else { return }
+        if animate {
+            NSAnimationContext.runAnimationGroup { c in
+                c.duration = 0.28
+                c.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                w.animator().setFrame(f, display: true)
+            }
+        } else {
+            w.setFrame(f, display: true)
+        }
+    }
+
+    /// 探出头；给了时长就到点自己缩回去（鼠标还在上面就不缩）
+    private func peek(for seconds: Double? = nil) {
+        hideTask?.cancel()
+        peeking = true
+        placeDocked(peek: true, animate: true)
+        if let seconds { scheduleHide(after: seconds) }
+    }
+
+    private func scheduleHide(after seconds: Double = 0.7) {
+        hideTask?.cancel()
+        hideTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled, docked, !hover, drag == nil else { return }
+            peeking = false
+            placeDocked(peek: false, animate: true)
+        }
+    }
+
+    private func dock() {
+        guard let w = window, dockScreen(w) != nil else { return }
+        docked = true
+        peek(for: 1.2)
+    }
+
+    /// 从墙里出来：完整地站回屏幕里，气泡也回来
+    private func undock() {
+        hideTask?.cancel()
+        docked = false
+        peeking = false
+        guard let w = window, let vis = (w.screen ?? NSScreen.main)?.visibleFrame else { return }
+        let width = currentWidth
+        let f = NSRect(x: vis.maxX - width - 16, y: w.frame.minY, width: width, height: w.frame.height)
+        // 等宽度变化引起的 resize 先跑完（它按原来的左边缘改宽），再从墙边滑出来
+        DispatchQueue.main.async {
+            NSAnimationContext.runAnimationGroup({ c in
+                c.duration = 0.3
+                w.animator().setFrame(f, display: true)
+            }, completionHandler: { w.saveFrame(usingName: "XiaokeFloatingPet") })
+        }
+    }
+
+    private func dockHandle(_ kind: Provider) -> some View {
+        Capsule()
+            .fill(.regularMaterial)
+            .overlay(Capsule().strokeBorder(kind.tint.opacity(0.6), lineWidth: 1))
+            .overlay(Capsule().fill(kind.tint).frame(width: 2, height: 14))
+            .frame(width: 8, height: 38)
+            .shadow(color: .black.opacity(0.2), radius: 2)
+            .help(L("鼠标移过来，宠物就会探出头"))
+    }
+
     /// 窗口高度跟着宠物数量变，底边不动（往上长）；折叠气泡时窗口变窄，左边不动
     private func resize(_ n: Int) {
         guard let w = window else { return }
+        if docked { placeDocked(peek: peeking, animate: false); return }
         let h = Self.rowHeight * CGFloat(n), width = currentWidth
-        guard abs(w.frame.height - h) > 0.5 || abs(w.frame.width - width) > 0.5 else { return }
-        w.setFrame(NSRect(x: w.frame.minX, y: w.frame.minY, width: width, height: h), display: true, animate: false)
+        // 往上长到菜单栏下面会把顶上的宠物挡住：顶边超出可见区域时整体往下挪
+        var y = w.frame.minY
+        if let vis = (w.screen ?? NSScreen.main)?.visibleFrame { y = max(min(y, vis.maxY - h), vis.minY) }
+        guard abs(w.frame.height - h) > 0.5 || abs(w.frame.width - width) > 0.5 || abs(w.frame.minY - y) > 0.5 else { return }
+        w.setFrame(NSRect(x: w.frame.minX, y: y, width: width, height: h), display: true, animate: false)
         w.saveFrame(usingName: "XiaokeFloatingPet")
     }
 

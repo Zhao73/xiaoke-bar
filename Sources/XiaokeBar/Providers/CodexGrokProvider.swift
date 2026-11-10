@@ -68,7 +68,14 @@ enum CodexProvider {
                 newest = (full, m)
             }
         }
-        guard let path = newest?.0, let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        // 会话日志可能有几十 MB，只读结尾 1MB（额度快照每轮都会写，最新一条一定在末尾附近），避免整份读进内存
+        guard let path = newest?.0, let fh = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? fh.close() }
+        let size = (try? fh.seekToEnd()) ?? 0
+        let window: UInt64 = 1 << 20
+        try? fh.seek(toOffset: size > window ? size - window : 0)
+        guard let data = try? fh.readToEnd() else { return nil }
+        let text = String(decoding: data, as: UTF8.self)
         for line in text.split(separator: "\n").reversed() where line.contains("\"rate_limits\"") {
             guard let j = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                   let rl = j.dict("payload")?.dict("rate_limits") else { continue }

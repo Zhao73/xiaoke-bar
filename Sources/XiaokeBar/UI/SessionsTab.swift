@@ -10,7 +10,7 @@ struct SessionsTab: View {
 
     var body: some View {
         let all = model.stats?.sessions ?? []
-        let list = all.filter { source == nil || $0.provider == source }
+        let list = all.filter { !$0.hidden && (source == nil || $0.provider == source) }
             .filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || ($0.cwd ?? "").localizedCaseInsensitiveContains(query) }
             .prefix(120)
         ScrollViewReader { proxy in

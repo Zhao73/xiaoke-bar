@@ -7,14 +7,22 @@ struct QuotaTab: View {
         ScrollView {
             VStack(spacing: 12) {
                 if Pro.shared.hasAccess {
-                    ForEach(Array(model.visibleAccounts.enumerated()), id: \.element.id) { i, a in
-                        ClaudeCard(account: a).staggerIn(i)
+                    LayoutBar()
+                    if model.quotaSideBySide {
+                        SideBySideGrid().staggerIn(0)
+                        if model.showsCard(.gemini) { GeminiCard().hideCardMenu(.gemini).staggerIn(1) }
+                        if model.showsCard(.grok) { GrokCard().hideCardMenu(.grok).staggerIn(2) }
+                        AddAccountCard().staggerIn(3)
+                    } else {
+                        ForEach(Array(model.visibleAccounts.enumerated()), id: \.element.id) { i, a in
+                            ClaudeCard(account: a).staggerIn(i)
+                        }
+                        let n = model.visibleAccounts.count
+                        if model.showsCard(.codex) { CodexCard().hideCardMenu(.codex).staggerIn(n) }
+                        if model.showsCard(.gemini) { GeminiCard().hideCardMenu(.gemini).staggerIn(n + 1) }
+                        if model.showsCard(.grok) { GrokCard().hideCardMenu(.grok).staggerIn(n + 2) }
+                        AddAccountCard().staggerIn(n + 3)
                     }
-                    let n = model.visibleAccounts.count
-                    CodexCard().staggerIn(n)
-                    GeminiCard().staggerIn(n + 1)
-                    GrokCard().staggerIn(n + 2)
-                    AddAccountCard().staggerIn(n + 3)
                 } else {
                     // 免费版：只看主账号，其余换成一张解锁卡片
                     if let a = model.visibleAccounts.first { ClaudeCard(account: a).staggerIn(0) }
@@ -25,6 +33,234 @@ struct QuotaTab: View {
             .padding(.vertical, 10)
         }
         .scrollIndicators(.never)
+    }
+}
+
+// MARK: 排版切换 + 并排小卡片
+
+/// 额度页顶上的一行：左边选新会话在哪个文件夹打开（并排时卡片里放不下），右边切换排版
+struct LayoutBar: View {
+    @Environment(AppModel.self) private var model
+    var body: some View {
+        HStack(spacing: 8) {
+            if model.quotaSideBySide { WorkDirMenu() }
+            Spacer(minLength: 0)
+            HStack(spacing: 2) {
+                seg(icon: "rectangle.grid.1x2", help: L("大卡片"), on: !model.quotaSideBySide) { model.quotaSideBySide = false }
+                seg(icon: "rectangle.split.3x1", help: L("并排"), on: model.quotaSideBySide) { model.quotaSideBySide = true }
+            }
+            .padding(2)
+            .background(.primary.opacity(0.06), in: Capsule())
+        }
+        .padding(.horizontal, 2)
+    }
+
+    private func seg(icon: String, help: String, on: Bool, action: @escaping () -> Void) -> some View {
+        Button { withAnimation(.spring(duration: 0.35)) { action() } } label: {
+            Image(systemName: icon).font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(on ? .primary : .secondary)
+                .frame(width: 30, height: 20)
+                .background(Capsule().fill(.primary.opacity(on ? 0.14 : 0)))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+}
+
+/// 几个账号横着排：每列一张小卡片（最多 3 列，多了换行），各自有新会话 / 继续 / 选会话
+struct SideBySideGrid: View {
+    @Environment(AppModel.self) private var model
+    var body: some View {
+        let n = model.visibleAccounts.count + (model.showsCard(.codex) ? 1 : 0)
+        let cols = Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top), count: max(1, min(3, n)))
+        LazyVGrid(columns: cols, spacing: 8) {
+            ForEach(model.visibleAccounts) { a in ClaudeTile(account: a) }
+            if model.showsCard(.codex) { CodexTile().hideCardMenu(.codex) }
+        }
+    }
+}
+
+/// 卡片右键「不显示这张卡片」：没有 Codex / Gemini / Grok 账号的人用不上，可以关掉（设置 → 账号里能再打开）
+private struct HideCardMenu: ViewModifier {
+    @Environment(AppModel.self) private var model
+    let provider: Provider
+    func body(content: Content) -> some View {
+        content.contextMenu {
+            Button { withAnimation(.spring(duration: 0.35)) { model.hideCard(provider) } } label: {
+                Label(L("不显示这张卡片"), systemImage: "eye.slash")
+            }
+        }
+    }
+}
+
+extension View {
+    func hideCardMenu(_ p: Provider) -> some View { modifier(HideCardMenu(provider: p)) }
+}
+
+struct ClaudeTile: View {
+    @Environment(AppModel.self) private var model
+    var account: ClaudeAccount
+    var body: some View {
+        let usage = model.claudeUsage[account.id]
+        let state = model.claudeState[account.id] ?? .idle
+        let rings = usage.map { u in
+            [u.fiveHour.map { (L("5 小时"), $0) }, u.weekly.map { (L("本周"), $0) }].compactMap { $0 }
+        }
+        SideTile(provider: .claude, name: model.nickname(account), plan: account.planName, state: state,
+                 rings: rings, colors: Palette.claude) {
+            if model.needsReauth.contains(account.id) {
+                TileButton(title: L("重新授权"), icon: "key.fill", tint: .orange, prominent: true) {
+                    Launcher.run(account.command + " auth login", title: L("%@ 重新授权", account.command))
+                }
+            }
+            TileButton(title: L("新会话"), icon: "plus", tint: Provider.claude.tint, prominent: true) { launch(.new) }
+            HStack(spacing: 5) {
+                TileButton(title: L("继续"), icon: "arrow.uturn.forward", tint: Provider.claude.tint) { launch(.continueLast) }
+                    .help(L("继续上次"))
+                TileButton(title: L("选会话"), icon: "list.bullet", tint: Provider.claude.tint) { launch(.pick) }
+            }
+        }
+    }
+
+    /// 和大卡片的 LaunchRow 一样：一键开会话是完整版功能
+    private func launch(_ mode: Launcher.ClaudeMode) {
+        guard Pro.shared.hasAccess else { Pro.shared.showPaywall = true; return }
+        Launcher.claude(account, mode: mode, dir: model.workDir)
+    }
+}
+
+struct CodexTile: View {
+    @Environment(AppModel.self) private var model
+    var body: some View {
+        let s = model.codex
+        SideTile(provider: .codex, name: "Codex", plan: s?.planName ?? L("未登录"), state: model.codexState,
+                 rings: s.map { $0.windows.prefix(2).map { (L($0.title), $0) } }, colors: Palette.codex) {
+            TileButton(title: L("新会话"), icon: "plus", tint: Provider.codex.tint, prominent: true) {
+                Launcher.run("codex", in: model.workDir, title: "codex")
+            }
+            HStack(spacing: 5) {
+                TileButton(title: L("继续"), icon: "arrow.uturn.forward", tint: Provider.codex.tint) {
+                    Launcher.run("codex resume --last", in: model.workDir, title: "codex")
+                }
+                .help(L("继续上次"))
+                TileButton(title: L("选会话"), icon: "list.bullet", tint: Provider.codex.tint) {
+                    Launcher.run("codex resume", in: model.workDir, title: "codex")
+                }
+            }
+        }
+    }
+}
+
+/// 并排小卡片的骨架：名字 + 套餐、两个小圆环、底部按钮。按钮固定贴底，一排卡片的按钮对齐
+struct SideTile<Buttons: View>: View {
+    var provider: Provider
+    var name: String
+    var plan: String
+    var state: LoadState
+    var rings: [(String, QuotaWindow)]?     // nil = 还没读到
+    var colors: [Color]
+    @ViewBuilder var buttons: Buttons
+
+    var body: some View {
+        GlassCard(tint: provider.tint, padding: 9) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 5) {
+                    Logo(provider: provider, size: 15)
+                    Text(name).font(.system(size: 12, weight: .bold)).lineLimit(1).minimumScaleFactor(0.75)
+                    Spacer(minLength: 0)
+                    StateDot(state: state)
+                }
+                Chip(text: plan, color: provider.tint).lineLimit(1)
+                if let rings, !rings.isEmpty {
+                    HStack(alignment: .top, spacing: 4) {
+                        ForEach(rings, id: \.1.id) { title, w in MiniRing(w: w, title: title, colors: colors) }
+                    }
+                    .frame(maxWidth: .infinity)
+                } else if case .failed(let m) = state {
+                    Text(m).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(4)
+                } else {
+                    ShimmerPlaceholder().frame(height: 74)
+                }
+                Spacer(minLength: 0)
+                VStack(spacing: 5) { buttons }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
+}
+
+/// 小号圆环：中间是数字，下面是哪个窗口 + 重置倒计时
+struct MiniRing: View {
+    @Environment(AppModel.self) private var model
+    var w: QuotaWindow
+    var title: String
+    var colors: [Color]
+    private let size: CGFloat = 46
+
+    var body: some View {
+        let rem = model.showRemaining
+        let value = rem ? max(0, 100 - w.percent) : w.percent
+        let c = Palette.ring(w.percent, base: colors)
+        VStack(spacing: 3) {
+            ZStack {
+                Circle().stroke(.primary.opacity(0.08), lineWidth: 5)
+                Circle()
+                    .trim(from: 0, to: max(0.001, min(1, value / 100)))
+                    .stroke(AngularGradient(colors: c + [c.first!], center: .center, startAngle: .degrees(-90), endAngle: .degrees(270)),
+                            style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(.spring(duration: 0.9), value: value)
+                Text("\(Int(value.rounded()))")
+                    .font(.system(size: 14, weight: .bold, design: .rounded)).monospacedDigit()
+                    .contentTransition(.numericText(value: value))
+            }
+            .frame(width: size, height: size)
+            Text(rem ? L("%@剩余", title) : L("%@已用", title))
+                .font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.7)
+            if let r = w.resetsAt {
+                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                    Text(Fmt.countdown(to: r, now: ctx.date))
+                        .font(.system(size: 9, weight: .semibold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(.tertiary).lineLimit(1).minimumScaleFactor(0.7)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .help(L("%@已用 %d%%，剩余 %d%%", title, Int(w.percent.rounded()), Int((100 - w.percent).rounded())) + (w.resetsAt.map { L("，%@ 重置", Fmt.shortDate($0)) } ?? ""))
+    }
+}
+
+/// 撑满卡片宽度的按钮（并排卡片很窄，PillButton 的固定宽度放不下）
+struct TileButton: View {
+    var title: String
+    var icon: String
+    var tint: Color
+    var prominent = false
+    var action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Image(systemName: icon).font(.system(size: 9, weight: .bold))
+                Text(title).font(.system(size: 10.5, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.75)
+            }
+            .foregroundStyle(prominent ? .white : .primary)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 3).padding(.vertical, 5)
+            .background {
+                if prominent {
+                    Capsule().fill(LinearGradient(colors: [tint.opacity(hover ? 1 : 0.92), tint.opacity(0.75)], startPoint: .top, endPoint: .bottom))
+                        .shadow(color: tint.opacity(hover ? 0.45 : 0.25), radius: hover ? 6 : 3, y: 1.5)
+                } else {
+                    Capsule().fill(.primary.opacity(hover ? 0.12 : 0.07))
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
     }
 }
 
@@ -151,6 +387,14 @@ struct ClaudeCard: View {
                     ShimmerPlaceholder().frame(height: 110)
                 }
                 if case .stale(let m) = state, usage != nil { Text(m).font(.system(size: 10)).foregroundStyle(.orange) }
+                if case .ok = state, let usage {
+                    // 正常应该几分钟就刷新一次；超过半小时没更新，把数据的年龄标出来，免得旧数字被当成实时的
+                    TimelineView(.periodic(from: .now, by: 60)) { ctx in
+                        if ctx.date.timeIntervalSince(usage.fetchedAt) > 1800 {
+                            Text(L("%@的数据 · %@", Fmt.ago(usage.fetchedAt), L("正在更新…"))).font(.system(size: 10)).foregroundStyle(.orange)
+                        }
+                    }
+                }
                 MoreSection {
                     if let usage, !usage.breakdown.isEmpty, usage.breakdown.contains(where: { $0.percent > 0 }) {
                         BreakdownBar(rows: usage.breakdown)
@@ -430,6 +674,7 @@ struct CodexCard: View {
         var parts: [String] = []
         if let e = s.email { parts.append(model.maskEmails ? Fmt.maskEmail(e) : e) }
         if s.fromLocalLog { parts.append(L("离线数据 · %@", Fmt.ago(s.fetchedAt))) }
+        else if Date().timeIntervalSince(s.fetchedAt) > 1800 { parts.append(L("%@的数据", Fmt.ago(s.fetchedAt))) }
         return parts.joined(separator: " · ")
     }
 }

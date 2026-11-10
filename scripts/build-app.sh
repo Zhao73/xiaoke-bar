@@ -27,12 +27,20 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>小克快传：在同一个 Wi-Fi 下找到你的其他设备，直接传文字、图片、文件和搬家数据。</string>
+  <key>NSBonjourServices</key><array><string>_xiaoke-drop._tcp</string></array>
   <key>NSAppleEventsUsageDescription</key><string>点桌面宠物的气泡时，切到这个会话所在的终端标签页。</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
   <key>CFBundleLocalizations</key><array><string>zh-Hans</string><string>zh-Hant</string><string>en</string><string>ja</string><string>ko</string><string>de</string><string>fr</string><string>es</string><string>it</string><string>pt-BR</string></array>
 </dict></plist>
 PLIST
+# 本机有开发者证书就自动用它签：签名固定后「录屏」等系统权限只要授权一次，
+# 不然每次编译签名都变，截图功能每次更新都要重新授权。SIGN_ID=- 可强制本机自签名
+if [[ -z "${SIGN_ID:-}" ]]; then
+  SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)
+fi
+[[ "${SIGN_ID:-}" == "-" ]] && SIGN_ID=""
 if [[ -n "${SIGN_ID:-}" ]]; then
   codesign --force --options runtime --timestamp --entitlements Resources/XiaokeBar.entitlements -s "$SIGN_ID" "$APP"
   codesign --verify --strict --verbose=2 "$APP"
@@ -43,6 +51,8 @@ if [[ "${1:-}" == "--install" ]]; then
   mkdir -p ~/Applications
   rm -rf ~/Applications/小克额度栏.app
   cp -R "$APP" ~/Applications/
+  # 装好后删掉编译目录里的那份，免得聚焦搜索/启动台里出现两个小克，点错了开出第二个
+  rm -rf "$APP"
   echo "已安装到 ~/Applications/小克额度栏.app"
 fi
-echo "打包完成：$APP"
+if [[ -d "$APP" ]]; then echo "打包完成：$APP"; fi

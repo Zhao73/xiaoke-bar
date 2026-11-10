@@ -20,7 +20,7 @@ let package = Package(
             name: "XiaokeBarTests",
             dependencies: ["XiaokeBar"],
             path: "Tests/XiaokeBarTests",
-            swiftSettings: [.swiftLanguageMode(.v5)]
+            swiftSettings: appSettings
         ),
     ]
 )

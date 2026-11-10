@@ -43,6 +43,12 @@ struct PetView: View {
     var hasCat = false
     /// 空闲时在画布里左右溜达的距离（格）。在 Canvas 里画，不用外层每帧改位置，整页就不会跟着重新排版
     var wander: Double = 0
+    /// 预览还没保存的自定义形象（设置里用）；平时为空，按 PetArt.custom 画
+    var bodyOverride: CustomBody? = nil
+    /// 精灵图每帧停多久（灵动岛的动画字体每秒一帧，那边设成 1）
+    var spriteFrameSeconds: Double = 1.0 / 6
+    /// 指定用哪套精灵图（灵动岛单独选的宠物、宠物库预览）；平时为空，按 kind 找
+    var sprite: SpriteSheet? = nil
 
     static let cols: CGFloat = 26, rows: CGFloat = 16
     let ox = 3, oy = 5
@@ -66,6 +72,16 @@ struct PetView: View {
         }
         .frame(width: (Self.cols + wander * 2) * pixel, height: Self.rows * pixel)
         .accessibilityLabel("\(PetArt.name(kind)) · \(action.label)")
+    }
+
+    /// 精灵图一帧：高度撑满整块画布（16 格），水平以身体中心为准
+    private func drawSprite(_ g: inout some PetPainter, _ s: SpriteSheet, act: PetAction, strolling: Bool, facingLeft: Bool, dx: Double, t: Double) {
+        let row = SpritePets.row(for: act, strolling: strolling, faceLeft: facingLeft)
+        guard let img = SpritePets.frame(s, row: row, index: Int(t / spriteFrameSeconds)) else { return }
+        let h = Self.rows * pixel
+        let w = h * CGFloat(SpriteSheet.cellW) / CGFloat(SpriteSheet.cellH)
+        let cx = (Double(ox) + 8 + dx) * pixel
+        g.draw(image: img, in: CGRect(x: cx - w / 2, y: 0, width: w, height: h))
     }
 
     /// 道具上的主题色：小 G 本身是黑的，深色背景上要换成浅灰才看得见
@@ -129,6 +145,11 @@ struct PetView: View {
         if action != .idle { (sx, strolling, facingLeft) = (0, false, false) }
         let act = currentAction(tAbs, strolling: strolling)
         if act != .idle { strolling = false; facingLeft = false }
+        // 换成了通用宠物格式的精灵图：按动作挑一行，每秒 6 帧播放（道具和特效是像素宠物专用的，不画）
+        if bodyOverride == nil, let s = sprite ?? SpritePets.sheet(kind) {
+            drawSprite(&g, s, act: act, strolling: strolling, facingLeft: facingLeft, dx: act == .idle ? sx : 0, t: t)
+            return
+        }
         var pose = PetArt.Pose()
         var lift: Double = 0
         var dx: Double = act == .idle || act == .wave || act == .stretch || act == .juggle ? sx : 0
@@ -287,11 +308,15 @@ struct PetView: View {
             body.scaleBy(x: abs(flip) < 0.15 ? 0.15 * (flip < 0 ? -1 : 1) : flip, y: 1)
             body.translateBy(x: -cx, y: 0)
         }
-        for (x, y, c) in PetArt.pixels(kind, pose) { cell(&body, bx + Double(x), by + Double(y), c) }
-        if act == .love { drawBlush(&body, bx: bx, by: by) }
-        drawFace(&body, act, t: t, eyesClosed: pose.eyesClosed, look: pose.lookOffset, bx: bx, by: by + (pose.squash ? 1 : 0))
-        if glasses { drawGlasses(&body, look: pose.lookOffset, bx: bx, by: by + (pose.squash ? 1 : 0)) }
-        if let u = talkUntil, u.timeIntervalSinceReferenceDate > tAbs, !pose.eyesClosed || act != .sleep { drawMouth(&body, t: t, bx: bx, by: by + (pose.squash ? 1 : 0)) }
+        // 换成了自定义形象：画用户的像素图，脸已经在图里，不再画眼睛嘴巴
+        let custom = bodyOverride ?? PetArt.customBody(kind)
+        for (x, y, c) in custom.map({ PetArt.customPixels($0, pose) }) ?? PetArt.pixels(kind, pose) { cell(&body, bx + Double(x), by + Double(y), c) }
+        if custom == nil {
+            if act == .love { drawBlush(&body, bx: bx, by: by) }
+            drawFace(&body, act, t: t, eyesClosed: pose.eyesClosed, look: pose.lookOffset, bx: bx, by: by + (pose.squash ? 1 : 0))
+            if glasses { drawGlasses(&body, look: pose.lookOffset, bx: bx, by: by + (pose.squash ? 1 : 0)) }
+            if let u = talkUntil, u.timeIntervalSinceReferenceDate > tAbs, !pose.eyesClosed || act != .sleep { drawMouth(&body, t: t, bx: bx, by: by + (pose.squash ? 1 : 0)) }
+        }
         drawPropFront(&g, act, t: act == .eat ? eatClock(tAbs, fallback: t) : t, beat: beat, bx: bx, by: by)
         if landAge < 0.5 { drawDust(&g, age: landAge) }
         if enterAge > 0.55 && enterAge < 1.05 { drawDust(&g, age: enterAge - 0.55) }

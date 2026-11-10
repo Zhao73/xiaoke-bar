@@ -60,17 +60,30 @@ final class AppModel {
     }
     var lastRefresh: Date?
     var refreshing = false
+    private var refreshStartedAt = Date.distantPast
     var celebrateUntil: Date?
     var toast: String?
 
     enum Tab: String, CaseIterable, Identifiable {
-        case quota, sessions, stats, billing, settings
+        case quota, sessions
+        #if XIAOKE_PRIVATE && !APPSTORE
+        case drop                     // 小克快传（只在官网版）
+        #endif
+        case stats, billing, settings
         var id: String { rawValue }
         var title: String {
-            switch self { case .quota: L("额度"); case .sessions: L("会话"); case .stats: L("统计"); case .billing: L("账单"); case .settings: L("设置") }
+            switch self {
+            case .quota: L("额度"); case .sessions: L("会话"); case .stats: L("统计"); case .billing: L("账单"); case .settings: L("设置")
+            #if XIAOKE_PRIVATE && !APPSTORE
+            case .drop: L("快传")
+            #endif
+            }
         }
         var icon: String {
             switch self {
+            #if XIAOKE_PRIVATE && !APPSTORE
+            case .drop: "arrow.left.arrow.right"
+            #endif
             case .quota: "gauge.with.dots.needle.67percent"; case .stats: "chart.bar.xaxis"; case .sessions: "bubble.left.and.text.bubble.right"
             case .billing: "creditcard"; case .settings: "slider.horizontal.3"
             }
@@ -79,9 +92,9 @@ final class AppModel {
 
     /// 菜单栏显示方式
     enum MenuMode: String, CaseIterable, Identifiable {
-        case ticker, percent, icon
+        case ticker, side, percent, icon
         var id: String { rawValue }
-        var title: String { switch self { case .ticker: L("轮播（额度 + 性能）"); case .percent: L("只显示 5 小时额度"); case .icon: L("只显示小克") } }
+        var title: String { switch self { case .ticker: L("轮播（额度 + 性能）"); case .side: L("并排（各账号同时显示）"); case .percent: L("只显示 5 小时额度"); case .icon: L("只显示小克") } }
     }
 
     /// 轮播里可以出现的内容
@@ -116,12 +129,25 @@ final class AppModel {
     var menuAccount: String { didSet { defaults.set(menuAccount, forKey: "menuAccount") } }
     var nicknames: [String: String] { didSet { defaults.set(nicknames, forKey: "nicknames") } }
     var hiddenAccounts: [String] { didSet { defaults.set(hiddenAccounts, forKey: "hiddenAccounts") } }
+    /// 额度页不显示的卡片（codex / gemini / grok），没有这个账号的人可以关掉
+    var hiddenCards: [String] { didSet { defaults.set(hiddenCards, forKey: "hiddenCards") } }
+    func showsCard(_ p: Provider) -> Bool { !hiddenCards.contains(p.rawValue) }
+    func hideCard(_ p: Provider) { if showsCard(p) { hiddenCards.append(p.rawValue) } }
     var workDir: String { didSet { defaults.set(workDir, forKey: "workDir") } }
     var showRemaining: Bool { didSet { defaults.set(showRemaining, forKey: "showRemaining") } }
     var menuMode: MenuMode { didSet { defaults.set(menuMode.rawValue, forKey: "menuMode") } }
     var tickerItems: Set<TickerItem> { didSet { defaults.set(tickerItems.map(\.rawValue), forKey: "tickerItems") } }
     var renewalOverrides: [String: Double] { didSet { defaults.set(renewalOverrides, forKey: "renewalOverrides"); applyOverrides() } }
     var floatingPet: Bool { didSet { defaults.set(floatingPet, forKey: "floatingPet") } }
+    /// 菜单栏里的小克头像（关掉更窄；没有数字可显示时仍会露出来，不然菜单栏里点不到）
+    var menuShowPet: Bool { didSet { defaults.set(menuShowPet, forKey: "menuShowPet") } }
+    /// 额度页排版：每个账号一张大卡片，或者几个账号并排的小卡片
+    var quotaSideBySide: Bool { didSet { defaults.set(quotaSideBySide, forKey: "quotaSideBySide") } }
+    /// 截图批注的快捷键（默认 ⌃⌘A，和微信一样）
+    var shotEnabled: Bool { didSet { defaults.set(shotEnabled, forKey: "shotEnabled"); applyShotHotkey() } }
+    var shotHotkey: String { didSet { defaults.set(shotHotkey, forKey: "shotHotkey"); applyShotHotkey() } }
+    /// 快捷键没注册上（被别的 App 占用）
+    var shotHotkeyFailed = false
     var notifyDone: Bool { didSet { defaults.set(notifyDone, forKey: "notifyDone"); if notifyDone { requestNotify() } } }
     /// 会话停下来等你确认 / 回答时提醒
     var notifyAsking: Bool { didSet { defaults.set(notifyAsking, forKey: "notifyAsking"); if notifyAsking { requestNotify() } } }
@@ -175,7 +201,7 @@ final class AppModel {
         HomeAccess.restore()
         defaults.register(defaults: ["refreshMinutes": 3, "hideEmail": false, "notifyHigh": true, "notifyReset": true, "menuShowsPercent": true,
                                      "showRemaining": true, "menuMode": "ticker", "tickerItems": ["claude", "codex", "cpu", "memory", "disk"],
-                                     "floatingPet": false, "notifyDone": true, "doneSound": true, "petVolume": 0.6, "language": "system",
+                                     "floatingPet": false, "menuShowPet": true, "notifyDone": true, "doneSound": true, "petVolume": 0.6, "language": "system",
                                      "hasDog": true, "hasCat": true, "happiness": 70.0,
                                      "notifySystem": true, "cpuAlert": 90, "memAlert": 90, "diskAlertGB": 10,
                                      "notifyAsking": true, "quotaAlertPercent": 80])
@@ -192,12 +218,17 @@ final class AppModel {
         menuAccount = defaults.string(forKey: "menuAccount") ?? "auto"
         nicknames = (defaults.dictionary(forKey: "nicknames") as? [String: String]) ?? [:]
         hiddenAccounts = defaults.stringArray(forKey: "hiddenAccounts") ?? []
+        hiddenCards = defaults.stringArray(forKey: "hiddenCards") ?? []
         workDir = defaults.string(forKey: "workDir") ?? "~"
         showRemaining = defaults.bool(forKey: "showRemaining")
         menuMode = MenuMode(rawValue: defaults.string(forKey: "menuMode") ?? "") ?? .ticker
         tickerItems = Set((defaults.stringArray(forKey: "tickerItems") ?? []).compactMap(TickerItem.init))
         renewalOverrides = (defaults.dictionary(forKey: "renewalOverrides") as? [String: Double]) ?? [:]
         floatingPet = defaults.bool(forKey: "floatingPet")
+        menuShowPet = defaults.bool(forKey: "menuShowPet")
+        quotaSideBySide = defaults.bool(forKey: "quotaSideBySide")
+        shotEnabled = defaults.object(forKey: "shotEnabled") as? Bool ?? true
+        shotHotkey = defaults.string(forKey: "shotHotkey") ?? ShotHotkey.Preset.ctrlCmdA.rawValue
         notifyDone = defaults.bool(forKey: "notifyDone")
         notifyAsking = defaults.bool(forKey: "notifyAsking")
         quotaAlertPercent = defaults.integer(forKey: "quotaAlertPercent")
@@ -218,6 +249,12 @@ final class AppModel {
     }
 
     private var started = false
+
+    func applyShotHotkey() {
+        guard !Self.demo else { return }
+        let p = shotEnabled ? (ShotHotkey.Preset(rawValue: shotHotkey) ?? .ctrlCmdA) : nil
+        shotHotkeyFailed = !ShotHotkey.shared.register(p)
+    }
 
     func start() {
         // 菜单栏图标重绘时可能再次触发，只允许启动一次，否则会形成「刷新→重绘→再刷新」的死循环
@@ -484,9 +521,12 @@ final class AppModel {
     // MARK: 刷新
 
     func refreshAll() async {
-        guard !refreshing, !Self.demo else { return }
+        // 上一轮超过 3 分钟还没结束说明有一步卡住了，不再等它，否则额度会一直停在旧数字
+        guard !Self.demo, !refreshing || Date().timeIntervalSince(refreshStartedAt) > 180 else { return }
         refreshing = true
-        defer { refreshing = false; lastRefresh = Date() }
+        let started = Date()
+        refreshStartedAt = started
+        defer { if refreshStartedAt == started { refreshing = false }; lastRefresh = Date() }
         accounts = ClaudeProvider.discoverAccounts()
         applyOverrides()
         var g = GrokProvider.status()
@@ -553,6 +593,10 @@ final class AppModel {
                 claudeState[a.id] = .failed(msg)
             }
             if let p = error as? ProviderError, [.needsLogin, .keychainWrite, .notLoggedIn].contains(p) { needsReauth.insert(a.id) }
+            // 被限流 / 别人正在续期说明登录本身是好的：之前偶发一次读不到钥匙串挂上的「登录已失效」要摘掉，
+            // 不然接口一直限流时它永远不会被清除（第二个账号平时没人用，最容易一直挂着）
+            if case HTTPError.rateLimited = error { needsReauth.remove(a.id) }
+            if let p = error as? ProviderError, p == .refreshBusy { needsReauth.remove(a.id) }
         }
         if case .ok = claudeState[a.id] { needsReauth.remove(a.id) }
         // 资料每小时拉一次就够
@@ -688,7 +732,27 @@ final class AppModel {
     }
 
     /// 菜单栏轮播的每一条（图标 + 文字）
-    struct TickerEntry: Equatable { var symbol: String?; var provider: Provider?; var text: String }
+    struct TickerEntry: Equatable { var symbol: String?; var provider: Provider?; var text: String; var low = false }
+
+    /// 并排模式：每个账号一个「图标 + 数字」，同时显示。数字取 5 小时和本周里更紧张的那个，
+    /// 不带 % 号、不带名字，尽量窄（刘海屏右边只有一百多点的空位）。顺序和面板里的卡片一致
+    var sideEntries: [TickerEntry] {
+        var out: [TickerEntry] = []
+        func entry(_ p: Provider, _ used: [Double]) -> TickerEntry? {
+            guard let u = used.max() else { return nil }
+            let left = max(0, 100 - u)
+            return .init(provider: p, text: "\(Int((showRemaining ? left : u).rounded()))", low: left <= 10)
+        }
+        if tickerItems.contains(.claude) {
+            for a in visibleAccounts {
+                guard let u = claudeUsage[a.id], let e = entry(.claude, [u.fiveHour, u.weekly].compactMap { $0?.percent }) else { continue }
+                out.append(e)
+            }
+        }
+        if tickerItems.contains(.codex), let e = entry(.codex, codex?.windows.map(\.percent) ?? []) { out.append(e) }
+        if tickerItems.contains(.gemini), let e = entry(.gemini, gemini?.buckets.map(\.percent) ?? []) { out.append(e) }
+        return out
+    }
 
     var tickerEntries: [TickerEntry] {
         var out: [TickerEntry] = []

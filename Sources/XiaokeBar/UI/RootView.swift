@@ -25,6 +25,9 @@ struct RootView: View {
                     if Pro.shared.hasAccess { BillingTab().transition(.blurReplace) }
                     else { ProGate(title: L("账单"), detail: L("添加 API Key 后，查看各家 API 的余额、本月花费和每天的走势。"), icon: "creditcard.fill").transition(.blurReplace) }
                 case .settings: SettingsTab().transition(.blurReplace)
+                #if XIAOKE_PRIVATE && !APPSTORE
+                case .drop: DropPanelTab().transition(.blurReplace)
+                #endif
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

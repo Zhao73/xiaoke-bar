@@ -13,35 +13,48 @@ enum Shell {
         task.arguments = args
         let pipe = Pipe()
         task.standardOutput = pipe
-        task.standardError = Pipe()
+        // 错误输出没人读，接到 Pipe 上写满 64KB 子进程就会卡住，所以直接丢掉
+        task.standardError = FileHandle.nullDevice
+        task.standardInput = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in done.signal() }
         do { try task.run() } catch { return (-1, "") }
-        let deadline = Date().addingTimeInterval(timeout)
-        var data = Data()
-        let handle = pipe.fileHandleForReading
-        // 先读完再等退出，避免输出塞满管道导致子进程卡住
-        data = handle.readDataToEndOfFile()
-        while task.isRunning && Date() < deadline { usleep(20_000) }
-        if task.isRunning { task.terminate() }
-        return (task.terminationStatus, String(decoding: data, as: UTF8.self))
+        // 边跑边读，避免输出塞满管道；读的那一步本身不设限，所以超时由下面的 done 把关
+        let box = DataBox()
+        let readDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            box.data = pipe.fileHandleForReading.readDataToEndOfFile()
+            readDone.signal()
+        }
+        if done.wait(timeout: .now() + timeout) == .timedOut { task.terminate(); return (-1, "") }
+        _ = readDone.wait(timeout: .now() + 2)
+        return (task.terminationStatus, String(decoding: box.data, as: UTF8.self))
     }
+
+    /// 读线程写、调用方读，中间用信号量隔开，不会同时访问
+    private final class DataBox: @unchecked Sendable { var data = Data() }
 }
 
 extension Shell {
     /// 把内容从标准输入喂给命令（用于 security -i，避免令牌出现在进程列表里）
     @discardableResult
-    static func run(_ launchPath: String, _ args: [String], stdin: String) -> Int32 {
+    static func run(_ launchPath: String, _ args: [String], stdin: String, timeout: TimeInterval = 8) -> Int32 {
         if Sandbox.isOn { return -1 }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: launchPath)
         task.arguments = args
         let inPipe = Pipe()
         task.standardInput = inPipe
-        task.standardOutput = Pipe()
-        task.standardError = Pipe()
+        // 输出必须丢掉而不是接空 Pipe：security -i 出错时会往里写，写满后它永远退不出，
+        // 以前就因为这样卡死过 11 个小时，期间额度一次都没刷新
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in done.signal() }
         do { try task.run() } catch { return -1 }
         inPipe.fileHandleForWriting.write(Data(stdin.utf8))
         try? inPipe.fileHandleForWriting.close()
-        task.waitUntilExit()
+        if done.wait(timeout: .now() + timeout) == .timedOut { task.terminate(); return -1 }
         return task.terminationStatus
     }
 }
@@ -116,6 +129,7 @@ enum HTTP {
     static let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 15
+        c.timeoutIntervalForResource = 40   // 上面只管「多久没收到数据」；这里给整次请求封顶（默认是 7 天）
         c.httpCookieStorage = nil
         return URLSession(configuration: c)
     }()

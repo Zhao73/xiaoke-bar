@@ -75,7 +75,7 @@ raw_pat = re.compile(r'(?:\bText\(|\btitle: |\bname: )"[^"]*[一-鿿]')
 allowed = (".init(id:", "QuotaWindow(", "MoneyQuota(", "SyncWindow(", "SyncMoney(")
 raw = []
 for f in swift_files():
-    if f.name in TABLES or f.name == "SelfTest.swift":
+    if f.name in TABLES or f.name in ("SelfTest.swift", "ShotDemo.swift"):   # ShotDemo 是检查用的假桌面，不是界面
         continue
     for n, line in enumerate(f.read_text().splitlines(), 1):
         if raw_pat.search(line) and not any(k in line for k in allowed):

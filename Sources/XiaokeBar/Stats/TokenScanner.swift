@@ -29,6 +29,17 @@ struct FileRecord: Codable {
     var turns = 0                     // 模型回复次数
     var tools = 0                     // 工具调用次数
     var costUSD: Double?              // 官方记录的真实花费（目前只有 Grok 有）
+    // 会话列表用，规则和 `claude --resume` 一样：标题 自定义名 > AI 起的名 > 摘要 > 第一句话；
+    // 程序调用的会话（claude -p / SDK、codex exec）不进列表，token 照算
+    var customTitle: String?
+    var summary: String?
+    var firstPrompt: String?
+    var branch: String?
+    var hidden = false
+    var headChecked = false           // 文件开头（入口、第一句话、分支）看过没有；旧缓存的记录补看一次
+    /// 文件开头按哪一版规则看的。2：入口字段不在前 64KB 也会往后找（程序调用的会话第一行常是几十 KB 的提示词）
+    var headVersion = 0
+    static let currentHeadVersion = 2
 
     init(provider: Provider) { self.provider = provider }
 
@@ -55,6 +66,13 @@ struct FileRecord: Codable {
         turns = try c.decodeIfPresent(Int.self, forKey: .turns) ?? 0
         tools = try c.decodeIfPresent(Int.self, forKey: .tools) ?? 0
         costUSD = try c.decodeIfPresent(Double.self, forKey: .costUSD)
+        customTitle = try c.decodeIfPresent(String.self, forKey: .customTitle)
+        summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        firstPrompt = try c.decodeIfPresent(String.self, forKey: .firstPrompt)
+        branch = try c.decodeIfPresent(String.self, forKey: .branch)
+        hidden = try c.decodeIfPresent(Bool.self, forKey: .hidden) ?? false
+        headChecked = try c.decodeIfPresent(Bool.self, forKey: .headChecked) ?? false
+        headVersion = try c.decodeIfPresent(Int.self, forKey: .headVersion) ?? 0
     }
 }
 
@@ -82,6 +100,9 @@ struct SessionSummary: Identifiable, Hashable {
     var turns = 0
     var tools = 0
     var costUSD: Double?
+    var branch: String?
+    /// 程序调用产生的会话（claude -p / SDK、codex exec）：统计里照算，会话列表里不显示（和 claude --resume 一样）
+    var hidden = false
 
     /// 缓存命中率：读缓存占全部输入的比例
     var cacheHitRate: Double? {
@@ -203,7 +224,8 @@ final class TokenScanner {
                 mtime = (a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
             }
             let old = cache.files[path]
-            if let old, old.size == size, old.mtime == mtime { continue }
+            let needsHead = old.map { $0.headVersion < FileRecord.currentHeadVersion && ($0.provider == .claude || $0.provider == .codex) } ?? false
+            if let old, old.size == size, old.mtime == mtime, !needsHead { continue }
             var rec = old ?? FileRecord(provider: prov)
             // 文件变小了（被重写），从头来；Grok 的 usage.json 每次整份重写
             if size < rec.offset || prov == .grok || prov == .gemini { rec = FileRecord(provider: prov) }
@@ -284,7 +306,9 @@ final class TokenScanner {
             for (d, t) in r.days { ex.days[d, default: Tok()] += t }
             for (m, t) in r.models { ex.models[m, default: Tok()] += t }
             if !r.isSub {
-                if let t = r.title ?? r.lastPrompt { ex.title = t }
+                if let t = r.customTitle ?? r.title ?? r.summary ?? r.firstPrompt ?? r.lastPrompt { ex.title = t }
+                ex.hidden = r.hidden
+                ex.branch = r.branch ?? ex.branch
                 ex.path = path
                 ex.cwd = r.cwd ?? ex.cwd
                 ex.account = r.account ?? ex.account
@@ -305,8 +329,9 @@ final class TokenScanner {
         do { try fh.seek(toOffset: offset) } catch { return offset }
         var pos = offset
         var carry = Data()
+        // 每块 1MB：扫描是多线程并发的，块太大（原来 4MB，加上拼接又复制一份）十几个线程叠起来会瞬间占掉 100MB+
         while true {
-            guard let chunk = try? fh.read(upToCount: 4 << 20), !chunk.isEmpty else { break }
+            guard let chunk = try? fh.read(upToCount: 1 << 20), !chunk.isEmpty else { break }
             var buf = carry
             buf.append(chunk)
             var consumed = 0
@@ -342,6 +367,7 @@ final class TokenScanner {
                 r.sessionId = url.deletingPathExtension().lastPathComponent
             }
         }
+        if r.headVersion < FileRecord.currentHeadVersion { readHead(path: path, into: &r) }
         var seen = Set(r.recentKeys)
         var recent = r.recentKeys
         let startOffset = r.offset
@@ -373,7 +399,10 @@ final class TokenScanner {
             } else if Bytes.contains(line, "\"type\":\"ai-title\"") {
                 r.title = Bytes.stringValue(line, key: "\"aiTitle\":\"").map(Bytes.unescape)
             } else if Bytes.contains(line, "\"type\":\"custom-title\"") {
-                if let t = Bytes.stringValue(line, key: "\"customTitle\":\"") { r.title = Bytes.unescape(t) }
+                // 空字符串 = 用户清掉了自定义名
+                if let t = Bytes.stringValue(line, key: "\"customTitle\":\"") { r.customTitle = t.isEmpty ? nil : Bytes.unescape(t) }
+            } else if Bytes.contains(line, "\"type\":\"summary\"") {
+                if let t = Bytes.stringValue(line, key: "\"summary\":\"") { r.summary = Bytes.unescape(t) }
             } else if Bytes.contains(line, "\"type\":\"last-prompt\"") {
                 r.lastPrompt = Bytes.stringValue(line, key: "\"lastPrompt\":\"").map { String(Bytes.unescape($0).prefix(60)) }
             } else if Bytes.contains(line, "\"type\":\"bridge-session\"") {
@@ -383,6 +412,60 @@ final class TokenScanner {
         r.offset = newOffset
         r.recentKeys = recent
         return r
+    }
+
+    /// 看文件开头：是不是程序调用的会话、第一句话、git 分支（`claude --resume` 也只看头尾两段）。
+    /// claude -p / SDK 调用的会话，第一行常是一条几十 KB 的排队记录（整段提示词），
+    /// 入口字段（entrypoint）要到十几万字节后才出现：至少读 64KB，没见到入口字段就接着读，最多 1MB
+    private func readHead(path: String, into r: inout FileRecord) {
+        r.headChecked = true
+        r.headVersion = FileRecord.currentHeadVersion
+        guard let fh = FileHandle(forReadingAtPath: path) else { return }
+        defer { try? fh.close() }
+        let marker = Data((r.provider == .codex ? "\"type\":\"session_meta\"" : "\"entrypoint\":\"").utf8)
+        var data = Data()
+        while data.count < 1_048_576, let chunk = try? fh.read(upToCount: 65_536), !chunk.isEmpty {
+            data.append(chunk)
+            // 找到了入口字段，并且它那一行已经读完整（后面有换行）就够了
+            if let m = data.range(of: marker), data[m.upperBound...].contains(0x0A) { break }
+        }
+        guard !data.isEmpty else { return }
+        var fallback: String?
+        for line in data.split(separator: 0x0A) {
+            guard let text = String(data: Data(line), encoding: .utf8) else { continue }   // 最后一行可能被截断
+            if r.provider == .codex {
+                guard text.contains("\"type\":\"session_meta\"") else { continue }
+                // codex exec 是脚本 / 别的程序调用的，codex resume 默认也不列
+                r.hidden = text.contains("\"source\":\"exec\"") || text.contains("\"originator\":\"codex_exec\"")
+                return
+            }
+            if let e = Self.field(text, "entrypoint"), ["sdk-cli", "sdk-ts", "sdk-py"].contains(e) { r.hidden = true }
+            if let k = Self.field(text, "sessionKind"), k == "daemon" || k == "daemon-worker" { r.hidden = true }
+            if let b = Self.field(text, "gitBranch"), !b.isEmpty, b != "HEAD" { r.branch = b }
+            guard r.firstPrompt == nil, text.contains("\"type\":\"user\""), !text.contains("\"tool_result\""),
+                  !text.contains("\"isMeta\":true"), !text.contains("\"isCompactSummary\":true"),
+                  let j = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  let msg = j["message"] as? [String: Any] else { continue }
+            var said: String?
+            if let c = msg["content"] as? String { said = c }
+            else if let parts = msg["content"] as? [[String: Any]] { said = parts.first { $0["type"] as? String == "text" }?["text"] as? String }
+            guard let raw = said?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { continue }
+            if raw.hasPrefix("<") {
+                // 斜杠命令、系统提示：没有别的话时用命令名
+                if fallback == nil, let r0 = raw.range(of: "<command-name>"), let r1 = raw.range(of: "</command-name>"), r0.upperBound <= r1.lowerBound {
+                    fallback = String(raw[r0.upperBound..<r1.lowerBound])
+                }
+                continue
+            }
+            r.firstPrompt = String(raw.replacingOccurrences(of: "\n", with: " ").prefix(80))
+        }
+        if r.firstPrompt == nil { r.firstPrompt = fallback }
+    }
+
+    private static func field(_ line: String, _ key: String) -> String? {
+        guard let a = line.range(of: "\"\(key)\":\"") else { return nil }
+        guard let b = line[a.upperBound...].firstIndex(of: "\"") else { return nil }
+        return String(line[a.upperBound..<b])
     }
 
     // MARK: Codex
@@ -400,6 +483,7 @@ final class TokenScanner {
 
     private func scanCodex(path: String, rec: FileRecord, titles: [String: String]) -> FileRecord {
         var r = rec
+        if r.headVersion < FileRecord.currentHeadVersion { readHead(path: path, into: &r) }
         let startOffset = r.offset
         let newOffset = forEachLine(path: path, from: startOffset) { line in
             if r.sessionId.isEmpty, Bytes.contains(line, "\"type\":\"session_meta\"") {

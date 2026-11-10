@@ -22,6 +22,8 @@ protocol PetPainter {
     mutating func rotate(by: Angle)
     /// 以 at 为中心画一行字（音符、问号、「哈哈」）
     mutating func text(_ s: String, size: CGFloat, weight: Font.Weight, rounded: Bool, color: Color, at: CGPoint)
+    /// 画一张图（通用宠物格式的精灵图帧）
+    mutating func draw(image: CGImage, in rect: CGRect)
 }
 
 struct SwiftUIPainter: PetPainter {
@@ -45,6 +47,9 @@ struct SwiftUIPainter: PetPainter {
     mutating func scaleBy(x: CGFloat, y: CGFloat) { g.scaleBy(x: x, y: y) }
     mutating func text(_ s: String, size: CGFloat, weight: Font.Weight, rounded: Bool, color: Color, at p: CGPoint) {
         g.draw(Text(s).font(.system(size: size, weight: weight, design: rounded ? .rounded : .default)).foregroundColor(color), at: p)
+    }
+    mutating func draw(image: CGImage, in rect: CGRect) {
+        g.draw(Image(decorative: image, scale: 1), in: rect)
     }
 }
 
@@ -103,6 +108,17 @@ struct CGPainter: PetPainter {
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
         str.draw(at: CGPoint(x: p.x - sz.width / 2, y: p.y - sz.height / 2))
         NSGraphicsContext.restoreGraphicsState()
+    }
+
+    mutating func draw(image: CGImage, in rect: CGRect) {
+        ctx.saveGState(); defer { ctx.restoreGState() }
+        ctx.concatenate(transform)
+        ctx.setAlpha(opacity)
+        ctx.interpolationQuality = .high
+        // 视图是翻转坐标（原点在左上），图片要再翻一次才是正的
+        ctx.translateBy(x: rect.minX, y: rect.maxY)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.draw(image, in: CGRect(origin: .zero, size: rect.size))
     }
 
     // 颜色和字体转换有开销，一帧要画几百个格子，缓存起来

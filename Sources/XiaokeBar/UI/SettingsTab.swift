@@ -24,6 +24,20 @@ struct SettingsTab: View {
                     }
                     .buttonStyle(.plain).foregroundStyle(Provider.claude.tint)
                     .padding(.top, 2)
+                    Divider().opacity(0.5)
+                    // 没有这些账号的人可以把卡片关掉；关掉后也不再同步到 iPhone
+                    ForEach([Provider.codex, .gemini, .grok], id: \.self) { p in
+                        HStack(spacing: 8) {
+                            Logo(provider: p, size: 16)
+                            Text(p == .grok ? "Grok Build" : p.name).font(.system(size: 12, weight: .semibold))
+                            Spacer()
+                            Toggle("", isOn: Binding(get: { model.showsCard(p) }, set: { show in
+                                if show { model.hiddenCards.removeAll { $0 == p.rawValue } } else { model.hideCard(p) }
+                            }))
+                            .labelsHidden()
+                            .help(L("在额度页显示这张卡片"))
+                        }
+                    }
                 }
                 .staggerIn(0)
 
@@ -44,10 +58,10 @@ struct SettingsTab: View {
                     Picker(L("显示方式"), selection: $m.menuMode) {
                         ForEach(AppModel.MenuMode.allCases) { Text($0.title).tag($0) }
                     }
-                    if model.menuMode == .ticker {
-                        Text(L("轮播内容")).font(.system(size: 11)).foregroundStyle(.secondary)
+                    if model.menuMode == .ticker || model.menuMode == .side {
+                        Text(model.menuMode == .side ? L("并排显示哪些") : L("轮播内容")).font(.system(size: 11)).foregroundStyle(.secondary)
                         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 6) {
-                            ForEach(AppModel.TickerItem.allCases) { it in
+                            ForEach(model.menuMode == .side ? [.claude, .codex, .gemini] : AppModel.TickerItem.allCases) { it in
                                 Toggle(it.title, isOn: Binding(get: { model.tickerItems.contains(it) }, set: { on in
                                     if on { model.tickerItems.insert(it) } else { model.tickerItems.remove(it) }
                                 }))
@@ -61,7 +75,10 @@ struct SettingsTab: View {
                             ForEach(model.accounts) { a in Text(model.nickname(a)).tag(a.id) }
                         }
                     }
-                    Text(L("刘海屏菜单栏放不下时，系统会先藏最左边的图标。按住 ⌘ 把小克拖到靠右的位置，就不会被挡住（位置会记住）。"))
+                    if model.menuMode != .icon {
+                        SwitchRow(title: L("菜单栏里显示小克头像"), isOn: $m.menuShowPet)
+                    }
+                    Text(L("刘海屏菜单栏放不下时，小克会自动换成更窄的显示方式，不会被刘海挡住。"))
                         .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 .staggerIn(2)
@@ -110,6 +127,42 @@ struct SettingsTab: View {
                 }
                 .staggerIn(3)
 
+                section(L("截图与批注"), icon: "camera.viewfinder") {
+                    SwitchRow(title: L("快捷键截图（和微信一样框选，还能加批注）"), isOn: $m.shotEnabled)
+                    if model.shotEnabled {
+                        Picker(L("快捷键"), selection: $m.shotHotkey) {
+                            ForEach(ShotHotkey.Preset.allCases) { p in
+                                Text(p == .ctrlCmdA ? L("%@（和微信相同）", p.label) : p.label).tag(p.rawValue)
+                            }
+                        }
+                        if model.shotHotkeyFailed {
+                            Label(L("这个快捷键被别的 App 占用了，换一个试试"), systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11)).foregroundStyle(.orange)
+                        }
+                    }
+                    Text(L("框好范围后可以画框、箭头、马赛克、写字，或者用「批注」点一下、拖一个框写下要改的地方。「完成」复制图片；「发给会话」切到正在运行的 Claude / Codex，⌘V 粘贴就带上截图和每条批注。"))
+                        .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if model.shotHotkey == ShotHotkey.Preset.ctrlCmdA.rawValue {
+                        Text(L("微信也默认用 ⌃⌘A 截图。两边同时弹出的话，可以在微信「设置 → 快捷键」里关掉它的，或者在这里换一个。"))
+                            .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack {
+                        Button { ShotController.shared.start() } label: { Label(L("现在截一张"), systemImage: "camera.viewfinder") }
+                        Spacer()
+                        if !CGPreflightScreenCaptureAccess() {
+                            Button(L("开启录屏权限")) {
+                                if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") { NSWorkspace.shared.open(u) }
+                            }
+                        }
+                    }
+                }
+                .staggerIn(3)
+
+                #if XIAOKE_PRIVATE
+                CustomPetSection().staggerIn(3)
+                SpritePetSection().staggerIn(3)
+                #endif
+
                 #if APPSTORE
                 proSection.staggerIn(4)
                 #endif
@@ -126,7 +179,8 @@ struct SettingsTab: View {
                         .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     SwitchRow(title: L("开机自动打开"), isOn: Binding(get: { loginOn }, set: { v in model.launchAtLogin = v; loginOn = model.launchAtLogin }))
                     HStack {
-                        Button(L("打开数据文件夹")) { NSWorkspace.shared.open(Paths.support) }
+                        // App Store 版的数据在沙盒容器里（用户不该进去翻），审核按 2.4.5(i) 拒过，只在开源版给这个入口
+                        if !Sandbox.isOn { Button(L("打开数据文件夹")) { NSWorkspace.shared.open(Paths.support) } }
                         Spacer()
                         Button(L("重新统计 Token")) { Task { await model.rescan() } }
                     }

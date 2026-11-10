@@ -6,9 +6,13 @@ import Darwin
 /// Terminal 和 iTerm 再按 tty 选中对应的标签页，多开几个窗口也能切对。
 enum SessionOpener {
     /// 打开成功返回 App 名字；找不到宿主（比如进程已经退出）返回 nil
+    /// 找不到宿主 App 时再试一次（比如会话跑在 tmux 里、窗口已经关了），能处理就返回显示的名字
+    @MainActor static var fallback: ((LiveSession) -> String?)?
+
     @discardableResult
     static func open(_ s: LiveSession) -> String? {
-        guard s.pid > 0, let app = hostApp(of: s.pid) else { return nil }
+        guard s.pid > 0 else { return nil }
+        guard let app = hostApp(of: s.pid) else { return MainActor.assumeIsolated { fallback?(s) } }
         let tty = ttyName(of: s.pid)
         switch app.bundleIdentifier {
         case "com.apple.Terminal" where tty != nil && Sandbox.isOn:

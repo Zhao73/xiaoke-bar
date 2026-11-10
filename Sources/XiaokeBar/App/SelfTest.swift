@@ -53,6 +53,11 @@ enum SelfTest {
             let cost = x.costUSD ?? Pricing.cost(x.models)
             print("  最近: [\(x.provider.name)] \(x.title.prefix(24)) tok=\(x.tokens.total) 命中=\(x.cacheHitRate.map { String(format: "%.0f%%", $0 * 100) } ?? "-") 费用=\(cost.map(\.usd) ?? "-") 文件=\(x.bytes.bytesShort)/\(x.files) 轮=\(x.turns) 工具=\(x.tools)")
         }
+        let shown = s.sessions.filter { !$0.hidden }
+        print("== 会话列表 \(shown.count) 个（程序调用的 \(s.sessions.count - shown.count) 个不列出）")
+        for x in shown.prefix(12) {
+            print("  · [\(x.provider.name)] \(x.title.prefix(30)) · \(x.branch ?? "-") · \(x.bytes.bytesShort)")
+        }
         let mon = SystemMonitor()
         _ = mon.sample(); usleep(500_000)
         let sys = mon.sample()

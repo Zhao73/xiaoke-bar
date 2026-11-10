@@ -20,7 +20,9 @@ enum ClaudeProvider {
             guard let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
             for name in names.sorted() where name.hasPrefix("claude") {
                 let path = dir + "/" + name
-                guard let attrs = try? fm.attributesOfItem(atPath: path),
+                // 要看软链接指向的真文件大小：~/.local/bin/claude 是指向 100MB+ 原生程序的软链接，
+                // 只看链接本身的大小会把整个程序读进内存（每次全量扫描都读一遍）
+                guard let attrs = try? fm.attributesOfItem(atPath: (path as NSString).resolvingSymlinksInPath),
                       (attrs[.size] as? Int ?? 0) < 8192,
                       let text = try? String(contentsOfFile: path, encoding: .utf8),
                       let cfg = configDir(in: text) else { continue }
@@ -138,6 +140,10 @@ enum ClaudeProvider {
         if let exp = ISO.date(o["expiresAt"]), exp > Date().addingTimeInterval(120), let at = o["accessToken"] as? String {
             return Token(access: at, expiresAt: exp, subscription: o.str("subscriptionType"), tier: o.str("rateLimitTier"))
         }
+        // 换令牌前先把原样内容写回一次，确认钥匙串此刻写得进去（锁屏/睡眠时可能写不进）。
+        // 刷新令牌换一次就作废，换完写不回去的话 Claude Code 那边也会被登出，所以宁可这次不换
+        let current = String(decoding: try JSONSerialization.data(withJSONObject: json), as: UTF8.self)
+        guard Keychain.setPassword(current, service: a.keychainService, account: acct) else { throw ProviderError.refreshBusy }
         let scopes = (o["scopes"] as? [String]) ?? ["user:inference", "user:profile"]
         var req = URLRequest(url: URL(string: tokenURL)!)
         req.httpMethod = "POST"

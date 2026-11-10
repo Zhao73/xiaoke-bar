@@ -11,6 +11,8 @@ enum Snapshot {
         AppModel.skipUsageNetwork = true
         StaggerIn.disabled = true
         let model = AppModel()
+        // XIAOKE_SNAPSHOT_SIDE=1：额度页用并排排版截图
+        if ProcessInfo.processInfo.environment["XIAOKE_SNAPSHOT_SIDE"] == "1" { model.quotaSideBySide = true }
         model.start()
         let out = URL(fileURLWithPath: dir)
         try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
